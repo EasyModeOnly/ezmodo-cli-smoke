@@ -1,0 +1,252 @@
+name: CLI smoke
+
+# GENERATED. This file lives in the EzModo monorepo at
+# .github/mirror-files/cli-smoke/.github/workflows/smoke.yml and is copied
+# here by public-mirror.yml. An edit made in this repo is overwritten by the
+# next sync.
+#
+# Installs the EzModo CLI and launches it on macOS (arm64 and Intel) and
+# Windows. It holds no CLI source: the monorepo cross-compiles every binary on
+# its own Linux runners (T:4410, DEC:282) and hands over only what a user
+# downloads.
+#
+#   mode=candidate  a release that is not on the CDN yet. The monorepo puts
+#                   the binaries, checksums.txt and the installers with their
+#                   tests on a DRAFT release in this repo (named by `release`),
+#                   dispatches this, follows it, and deletes the draft. A draft
+#                   is visible only to people and tokens that can write here,
+#                   so nothing unreleased becomes public. The installer tests
+#                   (test-install.sh / test-install.ps1) serve the binary from
+#                   a local CDN and check install, checksum, PATH, upgrade and
+#                   signature handling, and that the installed CLI reports
+#                   `version`.
+#   mode=latest     after promotion: installs from https://ezmodo.com the way
+#                   users do and checks the CLI reports `version`, retrying for
+#                   about five minutes while the CDN catches up (#3217).
+#
+# WHY HERE. This repo is public, so its GitHub-hosted minutes are free; in the
+# private monorepo a macOS minute bills as ten, and a release stalled when
+# that budget ran out (1.6.2). The monorepo keeps the Linux legs, the
+# production approval, the release gate and the Sigstore signing.
+#
+# No secrets.
+
+run-name: CLI smoke ${{ inputs.mode }} ${{ inputs.version }} ${{ inputs.request && format('[{0}]', inputs.request) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version the CLI must report."
+        required: true
+        type: string
+      mode:
+        description: "candidate (a draft release in this repo) or latest (ezmodo.com)."
+        required: true
+        type: choice
+        options: [candidate, latest]
+      release:
+        description: "candidate only: the draft release holding the files."
+        required: false
+        type: string
+        default: ''
+      request:
+        description: "Set by the monorepo so it can find this run. Leave empty by hand."
+        required: false
+        type: string
+        default: ''
+
+# contents: write only because a DRAFT release is invisible to a read-only
+# token. Nothing here writes.
+permissions:
+  contents: write
+
+jobs:
+  install-sh:
+    name: install.sh ${{ inputs.mode }} (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      # Every OS reports: an Intel-only failure must not hide behind a
+      # cancelled arm64 run.
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: darwin-arm64
+          - os: macos-15-intel
+            platform: darwin-x64
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Download the candidate
+        if: inputs.mode == 'candidate'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          if [ -z "$RELEASE" ]; then
+            echo "::error::mode=candidate needs the release input"
+            exit 1
+          fi
+          mkdir -p candidate
+          for f in "ezmodo-${{ matrix.platform }}" install.sh test-install.sh; do
+            gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" --pattern "$f" --dir candidate --clobber
+          done
+          chmod +x "candidate/ezmodo-${{ matrix.platform }}"
+          ls -la candidate
+
+      # The arm64 binary must carry a valid signature (ad hoc is enough) or
+      # macOS kills it at launch. The monorepo signs it with rcodesign on Linux;
+      # this is Apple's own check of that signature. The Intel build keeps the
+      # signature bun ships, which Intel macOS does not enforce, as the
+      # natively built binaries always did.
+      - name: Check the code signature
+        if: inputs.mode == 'candidate' && matrix.platform == 'darwin-arm64'
+        run: |
+          codesign -dv "candidate/ezmodo-${{ matrix.platform }}" 2>&1
+          codesign --verify --strict --verbose=2 "candidate/ezmodo-${{ matrix.platform }}"
+
+      - name: Launch it
+        if: inputs.mode == 'candidate'
+        run: |
+          actual=$("candidate/ezmodo-${{ matrix.platform }}" --version)
+          if [ "$actual" != "$VERSION" ]; then
+            echo "::error::ezmodo-${{ matrix.platform }} --version printed '$actual', expected '$VERSION'"
+            exit 1
+          fi
+          echo "✅ ezmodo-${{ matrix.platform }} --version = $actual"
+
+      # dash and zsh ship with macOS.
+      - name: Run install.sh under sh, dash, bash and zsh
+        if: inputs.mode == 'candidate'
+        run: |
+          sh candidate/test-install.sh --binary "candidate/ezmodo-${{ matrix.platform }}" \
+            --version "$VERSION" --junit "cli-smoke-${{ matrix.platform }}.xml" \
+            sh dash bash zsh
+
+      - name: install.sh from /latest
+        if: inputs.mode == 'latest'
+        env:
+          ATTEMPTS: 7
+        run: |
+          dir="$RUNNER_TEMP/ezmodo-bin"
+          mkdir -p "$dir"
+          attempt=1
+          while :; do
+            rm -f "$dir/ezmodo"
+            actual="(install failed)"
+            if curl -fsSL "https://ezmodo.com/cli/install/scripts/latest/install.sh?run=$GITHUB_RUN_ID-$attempt" \
+                | EZMODO_INSTALL_DIR="$dir" sh; then
+              actual=$("$dir/ezmodo" --version 2>/dev/null || echo "(no version)")
+            fi
+            if [ "$actual" = "$VERSION" ]; then
+              echo "✅ /latest installed $actual (attempt $attempt)"
+              exit 0
+            fi
+            if [ "$attempt" -ge "$ATTEMPTS" ]; then
+              echo "::error::/latest installed '$actual', expected '$VERSION' after $attempt attempts"
+              exit 1
+            fi
+            delay=$((attempt * 15))
+            echo "::warning::Attempt $attempt: /latest installed '$actual', expected '$VERSION'; retrying in ${delay}s"
+            sleep "$delay"
+            attempt=$((attempt + 1))
+          done
+
+      # The monorepo downloads these after the run and uploads them to
+      # EzModo, which this repo has no key for (T:4415). Keep the names.
+      - name: Keep the JUnit report
+        if: always() && inputs.mode == 'candidate'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-smoke-${{ matrix.platform }}
+          path: cli-smoke-*.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  install-ps1:
+    name: install.ps1 ${{ inputs.mode }} (windows-x64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Download the candidate
+        if: inputs.mode == 'candidate'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          if [ -z "$RELEASE" ]; then
+            echo "::error::mode=candidate needs the release input"
+            exit 1
+          fi
+          mkdir -p candidate
+          for f in ezmodo-windows-x64.exe install.ps1 test-install.ps1; do
+            gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" --pattern "$f" --dir candidate --clobber
+          done
+          ls -la candidate
+
+      - name: Launch it
+        if: inputs.mode == 'candidate'
+        shell: pwsh
+        run: |
+          $actual = (& candidate/ezmodo-windows-x64.exe --version | Out-String).Trim()
+          if ($actual -ne $env:VERSION) {
+            Write-Host "::error::ezmodo-windows-x64.exe --version printed '$actual', expected '$env:VERSION'"
+            exit 1
+          }
+          Write-Host "ezmodo-windows-x64.exe --version = $actual"
+
+      - name: Run install.ps1 under Windows PowerShell 5.1 and pwsh
+        if: inputs.mode == 'candidate'
+        shell: pwsh
+        run: |
+          ./candidate/test-install.ps1 -Binary candidate/ezmodo-windows-x64.exe `
+            -Version "$env:VERSION" -Junit cli-smoke-windows-x64.xml `
+            -Shells powershell, pwsh
+
+      # Each attempt runs in a child pwsh: install.ps1 calls `exit 1` on
+      # failure, which under a plain `| iex` would end this step at once.
+      - name: install.ps1 from /latest
+        if: inputs.mode == 'latest'
+        shell: pwsh
+        env:
+          ATTEMPTS: 7
+        run: |
+          $env:EZMODO_INSTALL_SCOPE = "user"
+          $exe = "$env:LOCALAPPDATA\EzModo\ezmodo.exe"
+          $attempts = [int]$env:ATTEMPTS
+          for ($attempt = 1; ; $attempt++) {
+            Remove-Item -Force -ErrorAction SilentlyContinue $exe
+            $url = "https://ezmodo.com/cli/install/scripts/latest/install.ps1?run=$env:GITHUB_RUN_ID-$attempt"
+            pwsh -NoProfile -Command "irm '$url' | iex"
+            $actual = "(install failed)"
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $exe)) {
+              $actual = (& $exe --version | Out-String).Trim()
+            }
+            if ($actual -eq $env:VERSION) {
+              Write-Host "/latest installed $actual (attempt $attempt)"
+              exit 0
+            }
+            if ($attempt -ge $attempts) {
+              Write-Host "::error::/latest installed '$actual', expected '$env:VERSION' after $attempt attempts"
+              exit 1
+            }
+            $delay = $attempt * 15
+            Write-Host "::warning::Attempt ${attempt}: /latest installed '$actual', expected '$env:VERSION'; retrying in ${delay}s"
+            Start-Sleep -Seconds $delay
+          }
+
+      - name: Keep the JUnit report
+        if: always() && inputs.mode == 'candidate'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-smoke-windows-x64
+          path: cli-smoke-*.xml
+          if-no-files-found: warn
+          retention-days: 14
